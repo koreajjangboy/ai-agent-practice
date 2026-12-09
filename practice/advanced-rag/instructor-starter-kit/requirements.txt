@@ -91,3 +91,4 @@ yarl==1.25.1
 zstandard==0.25.0
 
 psycopg[binary]==3.3.9
+pgvector==0.5.1

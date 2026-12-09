@@ -1,7 +1,9 @@
 """B03-24B execution controls for the real re-ingestion path (EXC-01..16).
 
-The real OpenAI SDK (via LangChain) and the real Supabase/PostgREST client are used, but every HTTP request goes
-to an httpx.MockTransport, and sockets are blocked: no network, no API cost, no database.
+The real OpenAI SDK (via LangChain) is used, but every HTTP request goes to an httpx.MockTransport, and sockets are
+blocked. Storage goes to the personal PostgreSQL database through psycopg; here that connection is a fake
+(tests/conftest.py fake_pg): no network, no API cost, no database. db_http_requests is None on this path (psycopg
+sends no HTTP requests); the fake connection counts the write batches instead.
 Each test checks how many HTTP requests were actually sent, which proves there is no hidden retry.
 """
 import base64
@@ -38,6 +40,11 @@ def offline(monkeypatch):
     for k in ("OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
+
+
+@pytest.fixture(autouse=True)
+def pg(fake_pg):
+    return fake_pg
 
 
 @pytest.fixture
@@ -112,42 +119,42 @@ def assert_clean(rep):
 
 
 # EXC-01 normal: one batch embedding request, one upsert request, settings reach the HTTP layer
-def test_exc01_one_embedding_request_and_one_upsert(ko_pdf):
+def test_exc01_one_embedding_request_and_one_upsert(ko_pdf, pg):
     s = Server()
     code, rep = run(ko_pdf, s)
     assert code == 0, rep.message
     assert len(s.emb_requests) == 1 and rep.embedding_http_requests == 1 and rep.embedding_calls == 1
-    assert len(s.db_requests) == 1 and rep.db_http_requests == 1 and rep.db_writes == 1 and not s.other
+    assert len(pg.writes) == 1 and rep.db_http_requests is None and rep.db_writes == 1 and not s.other
+    assert pg.commits == 1 and pg.closed and s.db_requests == []
     sent = json.loads(s.emb_requests[0].content)
     assert sent["model"] == "text-embedding-3-small" and all(isinstance(t, str) for t in sent["input"])  # raw text
     assert len(sent["input"]) == rep.chunks
-    up = s.db_requests[0]
-    assert up.method == "POST" and up.url.path == "/rest/v1/poc_chunks" and "merge-duplicates" in up.headers["prefer"]
-    rows = json.loads(up.content)
-    assert [r["id"] for r in rows] == rep.chunk_ids and all(len(r["embedding"]) == 1536 for r in rows)
-    for req in (s.emb_requests[0], up):  # 30 s per phase at the transport
-        assert req.extensions["timeout"] == {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0}
+    rows = pg.writes[0]  # (id, source, page, content, embedding) per chunk, one upsert batch
+    assert [r[0] for r in rows] == rep.chunk_ids and all(len(r[4]) == 1536 for r in rows)
+    assert s.emb_requests[0].extensions["timeout"] == {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0}
+    assert pg.connect_kwargs["connect_timeout"] == 10
     assert s.emb_requests[0].headers.get("x-stainless-retry-count") == "0"
     assert_clean(rep)
 
 
-def test_exc02_default_clients_are_configured_without_retries():
+def test_exc02_default_clients_are_configured_without_retries(pg):
     counter = ingest.HttpCounter()
     model = ingest.default_embedder(client=ingest.http_client(counter, httpx.MockTransport(Server().handler)))
     assert model.max_retries == 0 and model.request_timeout == 30.0 and model.check_embedding_ctx_length is False
     assert model.client._client.max_retries == 0  # the OpenAI SDK client LangChain built
-    db = ingest.default_db(client=ingest.http_client(counter, httpx.MockTransport(Server().handler)))
-    assert db.options.postgrest_client_retry is False and db.postgrest.retry_enabled is False
+    db = ingest.default_db()  # psycopg: one connection attempt with a 10 s limit, no automatic retry layer
+    assert db is pg and pg.connect_kwargs["connect_timeout"] == 10
+    assert pg.connect_kwargs["options"].startswith("-c search_path=test_schema")
 
 
 @pytest.mark.parametrize("kind, expected", [("429", "HTTP_429"), ("500", "HTTP_500"),
                                             ("connect", "CONNECTION"), ("read_timeout", "TIMEOUT")])
-def test_exc03_06_embedding_errors_are_sent_once_and_write_nothing(ko_pdf, kind, expected):
+def test_exc03_06_embedding_errors_are_sent_once_and_write_nothing(ko_pdf, kind, expected, pg):
     s = Server(emb=kind)
     code, rep = run(ko_pdf, s)
     assert code == 3 and rep.error["kind"] == expected and rep.stage == "embed"
     assert len(s.emb_requests) == 1 and rep.embedding_http_requests == 1  # no SDK / LangChain retry
-    assert s.db_requests == [] and rep.db_http_requests == 0 and rep.db_writes == 0
+    assert pg.writes == [] and rep.db_http_requests is None and rep.db_writes == 0
     assert "not retried" in rep.message
     assert_clean(rep)
 
@@ -170,27 +177,32 @@ def test_exc09_quality_fail_creates_no_client(broken_pdf, monkeypatch):
     assert rep.embedding_http_requests is None and rep.db_http_requests is None
 
 
-def test_exc10_expect_chunks_mismatch_blocks_before_any_client(ko_pdf, monkeypatch):
+def test_exc10_expect_chunks_mismatch_blocks_before_any_client(ko_pdf, monkeypatch, pg):
     s, made = Server(), []
     real = ingest.http_client
     monkeypatch.setattr(ingest, "http_client", lambda *a, **k: made.append(1) or real(*a, **k))
     code, rep = run(ko_pdf, s, expected_chunks=99)
     assert code == 1 and rep.stage == "scope_check" and made == [] and s.emb_requests == [] and s.db_requests == []
     code, rep = run(ko_pdf, s, expected_chunks=rep.chunks)
-    assert code == 0 and len(s.emb_requests) == 1 and len(s.db_requests) == 1
+    assert code == 0 and len(s.emb_requests) == 1 and len(pg.writes) == 1
 
 
-@pytest.mark.parametrize("kind, expected, sql_code", [("500", "DB_API_ERROR", "XX000"), ("read_timeout", "TIMEOUT", None)])
-def test_exc11_db_write_failure_is_not_retried_and_state_unknown(ko_pdf, kind, expected, sql_code):
-    s = Server(db=kind)
+@pytest.mark.parametrize("failure", ["internal", "connection_lost"])
+def test_exc11_db_write_failure_is_not_retried_and_state_unknown(ko_pdf, failure, pg):
+    import psycopg
+    pg.fail = (psycopg.errors.InternalError_("boom SECRET-IN-BODY") if failure == "internal"
+               else psycopg.OperationalError("server closed the connection SECRET-IN-BODY"))
+    s = Server()
     code, rep = run(ko_pdf, s)
-    assert code == 4 and rep.error["kind"] == expected and rep.error["code"] == sql_code and rep.stage == "store"
-    assert len(s.db_requests) == 1 and rep.db_http_requests == 1 and rep.db_writes == 1
+    assert code == 4 and rep.error["kind"] == "ERROR" and rep.stage == "store"
+    assert rep.error["type"] == type(pg.fail).__name__
+    assert len(pg.writes) == 1 and pg.rollbacks == 1 and pg.commits == 0 and pg.closed
+    assert rep.db_http_requests is None and rep.db_writes == 1
     assert "DATABASE STATE UNKNOWN" in rep.message and "not retried" in rep.message
     assert_clean(rep)
 
 
-def test_exc12_report_failure_after_write_points_to_db_check(ko_pdf, tmp_path, monkeypatch, capsys):
+def test_exc12_report_failure_after_write_points_to_db_check(ko_pdf, tmp_path, monkeypatch, capsys, pg):
     s = Server()
 
     def fail(*a, **k):
@@ -199,7 +211,7 @@ def test_exc12_report_failure_after_write_points_to_db_check(ko_pdf, tmp_path, m
     code = ingest.main([str(ko_pdf), "--approved", "--report", str(tmp_path / "r.json")],
                        http_transport=httpx.MockTransport(s.handler))
     err = capsys.readouterr().err
-    assert code == 2 and len(s.db_requests) == 1  # the write happened; the exit code is about the report
+    assert code == 2 and len(pg.writes) == 1  # the write happened; the exit code is about the report
     assert "report not written" in err and "verify the database by query" in err and "exit 0" in err
     assert OPENAI_KEY not in err and DB_KEY not in err
 

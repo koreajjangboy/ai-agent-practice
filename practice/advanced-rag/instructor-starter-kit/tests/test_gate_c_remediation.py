@@ -169,6 +169,7 @@ def test_r11_misconfigured_mode_fails_closed_before_any_provider_call(upstream, 
     assert not upstream.emb_req and not upstream.chat_req and not upstream.rpc_req and not upstream.other
 
 
+@pytest.mark.skip(reason="Hybrid Retrieval 미도입: retrieve()는 개인 PostgreSQL legacy 경로 전용 (hybrid 재도입 시 해제)")
 def test_r12_hybrid_one_embedding_one_rpc_one_llm_and_parts_batched(hybrid):
     r = live("발판 폭은 몇 센티미터이고, 난간 높이는 얼마인가요?")
     assert r.status_code == 200, r.text
@@ -182,6 +183,7 @@ def test_r12_hybrid_one_embedding_one_rpc_one_llm_and_parts_batched(hybrid):
     assert [s["id"] for s in body["sources"]] == [f"{A}:1:0", f"{B}:2:0", f"{LEG}:3:0"]
 
 
+@pytest.mark.skip(reason="Hybrid Retrieval 미도입: retrieve()는 개인 PostgreSQL legacy 경로 전용 (hybrid 재도입 시 해제)")
 def test_r13_hybrid_prompt_separates_notice_and_material_mixed_with_real(hybrid):
     body = live("발판 폭은 몇 센티미터이고, 난간 높이는 얼마인가요?").json()
     sent = json.loads(hybrid.chat_req[0].content)["messages"]
@@ -196,13 +198,21 @@ def test_r13_hybrid_prompt_separates_notice_and_material_mixed_with_real(hybrid)
     assert {s["id"]: s.get("material") for s in body["sources"]}[f"{LEG}:3:0"] is None
 
 
-def test_r14_legacy_mode_prompt_and_rpc_unchanged(upstream):
+def test_r14_legacy_mode_prompt_and_rpc_unchanged(upstream, fake_pg):
+    # Legacy retrieval calls the personal PostgreSQL function directly (psycopg), not the Supabase REST RPC.
+    fake_pg.rows = [{"id": f"{'f' * 64}:{p}:0", "source": "doc.pdf", "page": p, "content": "근거", "similarity": s}
+                    for p, s in ((3, 0.5), (1, 0.4), (2, 0.3))]
     r = live("안전대 점검")
     assert r.status_code == 200 and "materials" not in r.json()
+    assert [s["page"] for s in r.json()["sources"]] == [3, 1, 2]
     sent = json.loads(upstream.chat_req[0].content)["messages"]
     assert sent[0]["content"] == poc.LEGACY_SYSTEM
     assert set(json.loads(sent[1]["content"])) == {"role", "question", "evidence"}
-    assert len(upstream.rpc_req) == 1 and json.loads(upstream.rpc_req[0].content)["match_count"] == 4
+    assert len(upstream.emb_req) == 1 and len(upstream.chat_req) == 1 and not upstream.rpc_req
+    assert len(fake_pg.executed) == 1 and fake_pg.closed
+    query, params = fake_pg.executed[0]
+    rendered = query.as_string(None) if hasattr(query, "as_string") else str(query)
+    assert '"test_schema"."poc_match_chunks"' in rendered and params[1] == 4
 
 
 def test_r15_hybrid_mock_query_unchanged(monkeypatch):

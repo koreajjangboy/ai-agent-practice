@@ -75,15 +75,73 @@ def default_embedder(*, client=None):
                             check_embedding_ctx_length=False, http_client=client)
 
 
-def default_db(*, client=None):
-    from supabase import create_client
-    from supabase.lib.client_options import SyncClientOptions
-    # postgrest_client_retry=False: no automatic resend (by default postgrest-py retries GET/HEAD on 503/520
-    # and network errors; the upsert is a POST and was never retried, but nothing is resent now).
-    # With an explicit httpx client, the timeout comes from that client (HTTP_TIMEOUT_S).
-    options = SyncClientOptions(postgrest_client_retry=False, postgrest_client_timeout=HTTP_TIMEOUT_S, httpx_client=client)
-    return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"], options=options)
 
+
+def default_db(*, client=None):
+    """Connect directly to the personal PostgreSQL database."""
+    import psycopg
+    from pgvector.psycopg import register_vector
+
+    schema = os.environ["DB_SCHEMA"]
+
+    conn = psycopg.connect(
+        host=os.environ["DB_HOST"],
+        port=int(os.environ["DB_PORT"]),
+        dbname=os.environ["DB_NAME"],
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+        sslmode=os.environ["DB_SSLMODE"],
+        connect_timeout=10,
+        options=f"-c search_path={schema},extensions,public",
+    )
+
+    try:
+        register_vector(conn)
+    except Exception:
+        conn.close()
+        raise
+
+    return conn
+
+
+
+def postgres_store(conn, schema: str, batch: list[dict]) -> None:
+    """Upsert one validated embedding batch into the personal PostgreSQL table."""
+    import psycopg
+    from psycopg import sql
+
+    query = sql.SQL("""
+        INSERT INTO {} (
+            id, source, page, content, embedding
+        )
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (id) DO UPDATE SET
+            source = EXCLUDED.source,
+            page = EXCLUDED.page,
+            content = EXCLUDED.content,
+            embedding = EXCLUDED.embedding
+    """).format(
+        sql.Identifier(schema, "poc_chunks")
+    )
+
+    values = [
+        (
+            row["id"],
+            row["source"],
+            row["page"],
+            row["content"],
+            row["embedding"],
+        )
+        for row in batch
+    ]
+
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(query, values)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 @dataclass
 class RunReport:
@@ -117,62 +175,112 @@ class RunReport:
         return json.dumps(self.__dict__, ensure_ascii=False, indent=2)
 
 
+
 def run(pdf: Path, *, approved: bool, dry_run: bool = False, strategy: str = "auto", expected: str = "ko",
         allow_warn: bool = False, th: Thresholds = Thresholds(), parsers=None,
         embedder_factory: Callable = default_embedder, db_factory: Callable = default_db,
         expected_chunks: int | None = None, embedding_dim: int | None = None,
         http_transport=None) -> tuple[int, RunReport]:
     rep = RunReport(source=pdf.name, dry_run=dry_run, strategy=strategy, expected=expected)
-    prep = prepare(pdf, strategy=strategy, expected=expected, allow_warn=allow_warn, th=th, parsers=parsers,  # 1-8
-                   expected_chunks=expected_chunks, chunk_size=CHUNK_SIZE, chunk_step=CHUNK_STEP,
-                   max_bytes=MAX_PDF_BYTES)
-    for name in ("sha256", "status", "stage", "parser", "parser_version", "selection_reason", "attempts",
-                 "layout_notes", "pages", "document_findings", "chunk_status", "message"):
+
+    prep = prepare(
+        pdf,
+        strategy=strategy,
+        expected=expected,
+        allow_warn=allow_warn,
+        th=th,
+        parsers=parsers,
+        expected_chunks=expected_chunks,
+        chunk_size=CHUNK_SIZE,
+        chunk_step=CHUNK_STEP,
+        max_bytes=MAX_PDF_BYTES,
+    )
+
+    for name in (
+        "sha256", "status", "stage", "parser", "parser_version",
+        "selection_reason", "attempts", "layout_notes", "pages",
+        "document_findings", "chunk_status", "message",
+    ):
         setattr(rep, name, getattr(prep, name))
+
     rows = prep.rows
     rep.chunks, rep.chunk_ids = len(rows), prep.chunk_ids
+
     if prep.code != 0:
         return prep.code, rep
+
     rep.stage = "chunk"
+
     if dry_run:
         rep.stage = "dry_run"
-        rep.message = f"DRY-RUN: gate {rep.status}; {len(rows)} chunks would be embedded (no API/DB call made)"
+        rep.message = (
+            f"DRY-RUN: gate {rep.status}; "
+            f"{len(rows)} chunks would be embedded (no API/DB call made)"
+        )
         return 0, rep
+
     if not approved:
         rep.message = "--approved is required for a real load"
         return 2, rep
+
     rep.stage = "embed"
-    emb_counter, db_counter = HttpCounter(), HttpCounter()
-    if embedder_factory is default_embedder:                                # 9
-        model = default_embedder(client=http_client(emb_counter, http_transport))
+    emb_counter = HttpCounter()
+
+    if embedder_factory is default_embedder:
+        model = default_embedder(
+            client=http_client(emb_counter, http_transport)
+        )
         rep.embedding_http_requests = 0
         dim = embedding_dim if embedding_dim is not None else EMBEDDING_DIM
     else:
         model, dim = embedder_factory(), embedding_dim
-    if db_factory is default_db:
-        db = default_db(client=http_client(db_counter, http_transport))
-        rep.db_http_requests = 0
-    else:
-        db = db_factory()
 
-    def counts():
-        if rep.embedding_http_requests is not None:
-            rep.embedding_http_requests = emb_counter.requests
-        if rep.db_http_requests is not None:
-            rep.db_http_requests = db_counter.requests
+    use_postgres = db_factory is default_db
+    db = None
 
-    code = embed_and_store(rows, model.embed_documents,                     # 9-10
-                           lambda batch: db.table("poc_chunks").upsert(batch).execute(),
-                           dim=dim, progress=rep, batch=BATCH, on_error=counts)
-    if code:
-        return code, rep
-    counts()
-    rep.stage = "done"
-    rep.message = f"Loaded {len(rows)} chunks; sha256={rep.sha256}"
-    return 0, rep
+    try:
+        if use_postgres:
+            db = default_db()
+            schema = os.environ["DB_SCHEMA"]
+            rep.db_http_requests = None
+
+            def store(batch):
+                postgres_store(db, schema, batch)
+        else:
+            db = db_factory()
+
+            def store(batch):
+                db.table("poc_chunks").upsert(batch).execute()
+
+        def counts():
+            if rep.embedding_http_requests is not None:
+                rep.embedding_http_requests = emb_counter.requests
+
+        code = embed_and_store(
+            rows,
+            model.embed_documents,
+            store,
+            dim=dim,
+            progress=rep,
+            batch=BATCH,
+            on_error=counts,
+        )
+
+        if code:
+            return code, rep
+
+        counts()
+        rep.stage = "done"
+        rep.message = f"Loaded {len(rows)} chunks; sha256={rep.sha256}"
+        return 0, rep
+
+    finally:
+        if use_postgres and db is not None:
+            db.close()
 
 
 _page_summary = page_summary  # kept for compatibility
+
 
 
 def build_parser() -> argparse.ArgumentParser:
